@@ -64,6 +64,15 @@ def exclusive(lock):
     return True
 
 
+def healthy(info, launch):
+    # On Windows a venv launcher can spawn a second Python process with a different PID.
+    return (
+        info.get("version") == 2
+        and info.get("launch_ns") == launch
+        and 0 <= time.time() - info.get("time", 0) < 6
+    )
+
+
 def supervise(url):
     failures = 0
     while not PAUSED.exists():
@@ -91,6 +100,8 @@ def supervise(url):
             }
         }
         started = time.time()
+        launch = time.time_ns()
+        env["MODEL_AUDIT_LAUNCH_NS"] = str(launch)
         proc = subprocess.Popen(
             [str(Path(sys.executable).with_name("python.exe")), "-IB", str(HERE / "worker.py")],
             stdin=subprocess.PIPE,
@@ -109,15 +120,14 @@ def supervise(url):
             while proc.poll() is None:
                 time.sleep(0.7)
                 s = read(relay.STATUS)
-                if s.get("version") == 2 and s.get("pid") == proc.pid:
-                    if time.time() - s.get("time", 0) < 6:
-                        last = time.time()
-                        if not url:
-                            url = endpoint()
-                        if time.time() - started > 120:
-                            failures = 0
-                        if read(BASE / "supervisor.json").get("stage") != "running":
-                            mark("running", worker=proc.pid)
+                if healthy(s, launch):
+                    last = time.time()
+                    if not url:
+                        url = endpoint()
+                    if time.time() - started > 120:
+                        failures = 0
+                    if read(BASE / "supervisor.json").get("stage") != "running":
+                        mark("running", worker=s["pid"])
                 if PAUSED.exists() or CYCLE.exists():
                     if not grace:
                         grace = time.monotonic() + 12
@@ -127,7 +137,7 @@ def supervise(url):
                     # Allow the worker to catch up after a system sleep.
                     time.sleep(3)
                     info = read(relay.STATUS)
-                    if info.get("pid") == proc.pid and time.time() - info.get("time", 0) < 6:
+                    if healthy(info, launch):
                         last = time.time()
                     else:
                         break
@@ -138,6 +148,8 @@ def supervise(url):
         if PAUSED.exists():
             return
         if CYCLE.exists():
+            if not url:
+                url = endpoint()
             continue
         failures += 1
         if failures >= 3:

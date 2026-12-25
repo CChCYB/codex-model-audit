@@ -11,6 +11,7 @@ import audit
 import collector
 import dashboard
 import relay
+import test_diagnostics
 from aiohttp import ClientSession, web
 
 
@@ -193,6 +194,7 @@ async def tests():
         print(
             "PASS: no history replay, simultaneous existing and new chats incl. first message, delayed match, contradictory responses, event dedup, restart, exact restore"
         )
+    await test_diagnostics.run()
 
 
 if __name__ == "__main__":

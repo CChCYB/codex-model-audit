@@ -122,9 +122,7 @@ class Tail:
                     when = r.get("timestamp")
                     if (
                         when
-                        and datetime.datetime.fromisoformat(
-                            when.replace("Z", "+00:00")
-                        ).timestamp()
+                        and datetime.datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp()
                         < collector.started
                     ):
                         continue
@@ -135,8 +133,10 @@ class Tail:
 
 
 class AllSessions:
-    def __init__(self, evidence, notify, home=HOME, base=BASE):
+    def __init__(self, evidence, notify, home=HOME, base=BASE, journal=None):
         self.home, self.base, self.evidence, self.notify = home, base, evidence, notify
+        self.journal = journal
+        self.retry_turns = {}
         self.started = time.time()
         self.paths = {}
         self.pending = {}
@@ -192,11 +192,57 @@ class AllSessions:
                         turns = set(TURN.findall(body))
                         if found and len(turns) == 1 and diff(*found.groups()):
                             self.signal(thread, next(iter(turns)), found[2], found[1])
-                self.high = end
+                previous, self.high = self.high, end
+                if previous is not None and self.journal is not None:
+                    self.observe_retries(con, previous, end)
             finally:
                 con.close()
         except (OSError, sqlite3.Error):
             pass
+
+    def observe_retries(self, con, previous, end):
+        for target, text, ts, thread in con.execute(
+            """SELECT target,feedback_log_body,ts,thread_id FROM logs WHERE id>? AND id<=?
+               AND ((level='WARN' AND target='codex_core::responses_retry'
+                     AND instr(feedback_log_body,'retrying response stream')>0)
+                OR (level='ERROR' AND target='codex_models_manager::manager'
+                     AND instr(feedback_log_body,'failed to refresh available models: request timed out')>0))
+               ORDER BY id""",
+            (previous, end),
+        ):
+            if target == "codex_core::responses_retry":
+                n = re.search(r"\bretries=(\d{1,3})\b", text)
+                delay = re.search(r"\bdelay=(\d{1,7})ms\b", text)
+                self.journal.record(
+                    "retry",
+                    "responses",
+                    stage="client",
+                    retry=int(n[1]) if n else None,
+                    delay_ms=int(delay[1]) if delay else None,
+                )
+                turns = set(TURN.findall(text))
+                if valid(thread) and len(turns) == 1 and type(ts) is int:
+                    key = (thread, next(iter(turns)))
+                    self.retry_turns[key] = ts
+                    if len(self.retry_turns) > 64:
+                        self.retry_turns.pop(next(iter(self.retry_turns)))
+            else:
+                self.journal.record("models_timeout", "models", stage="client")
+
+    def check_retries(self):
+        # A later verified response in this same turn need not be the identical request.
+        for key, ts in list(self.retry_turns.items()):
+            if time.time() - ts > 600:
+                del self.retry_turns[key]
+                continue
+            later = self.db.execute(
+                """SELECT 1 FROM responses WHERE thread=? AND turn=? AND status='verified'
+                   AND CAST(strftime('%s',time) AS INTEGER)>? LIMIT 1""",
+                (*key, ts),
+            ).fetchone()
+            if later:
+                del self.retry_turns[key]
+                self.journal.record("after_retry", "responses")
 
     def refresh(self, initial=False):
         active = set()
@@ -235,6 +281,8 @@ class AllSessions:
                     (key,),
                 )
                 self.pending.pop(key, None)
+                if self.journal:
+                    self.journal.record("ambiguous", "responses")
                 self.changed = True
             return
         self.db.execute(
@@ -270,6 +318,10 @@ class AllSessions:
             del self.pending[k]
             if status == "verified" and diff(req, actual):
                 self.signal(thread, turn, req, actual)
+            elif status != "verified" and self.journal:
+                self.journal.record(
+                    status, "responses", elapsed_ms=int((time.monotonic() - then) * 1000)
+                )
             self.changed = True
 
     def poll(self, force=False):
@@ -284,9 +336,16 @@ class AllSessions:
                 self.next_scan = 0
             except OSError:
                 problem += 1
+        if problem and not self.problem and self.journal:
+            self.journal.record("unreadable")
         self.problem = problem
         if now >= self.next_log:
             self.log()
+            if self.retry_turns:
+                try:
+                    self.check_retries()
+                except sqlite3.Error:
+                    pass
             self.next_log = now + 2
         self.resolve()
         self.db.commit()

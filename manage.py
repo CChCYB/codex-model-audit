@@ -23,9 +23,11 @@ PROGRAMS = (
     "collector",
     "control",
     "dashboard",
+    "diagnostics",
     "popup",
     "relay",
     "selftest",
+    "test_diagnostics",
     "supervisor",
     "worker",
 )
@@ -146,6 +148,13 @@ def status():
     )
     if (DEST / "report.html").exists():
         print("报告位置  CODEX_HOME 下的 model-audit/report.html")
+    if info.get("diagnostics_version"):
+        print(
+            "本次运行的异常及重试记录",
+            int(info.get("diagnostic_events", 0)),
+            "日志写入失败",
+            int(info.get("diagnostic_write_errors", 0)),
+        )
     return 0 if live(info) else 1
 
 
@@ -177,7 +186,7 @@ def setup(args):
     print(
         "仅适用于使用 ChatGPT 登录的本机 Codex。程序会修改当前用户的 openai_base_url，"
         "本机进程将处理认证头、请求和响应，并把请求转给官方 Codex 服务。"
-        "只保存核验元数据。"
+        "仅保存核验元数据和脱敏诊断日志。"
         + ("本次还会创建登录启动快捷方式。" if args.startup else "本次不新增登录启动项。")
     )
     if not args.accept and input("确认安装并启动？ [y/N] ").strip().lower() not in ("y", "yes"):
@@ -213,7 +222,7 @@ def setup(args):
         name = n + ".py"
         if APP != SOURCE / "app":
             shutil.copyfile(SOURCE / "app" / name, APP / name)
-    for name in ("manage.py", "README.md", "requirements.txt"):
+    for name in ("manage.py", "README.md", "SECURITY.md", "requirements.txt"):
         if SOURCE != DEST:
             shutil.copyfile(SOURCE / name, DEST / name)
     launchers()

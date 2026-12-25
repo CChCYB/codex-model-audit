@@ -42,6 +42,10 @@ py -3 -IB manage.py install --accept --startup
 3. 打开 **`%USERPROFILE%\.codex\model-audit\report.html`**。设置过 `CODEX_HOME` 时，请改到该目录下的 `model-audit` 文件夹。也可以在下载目录运行 `py -3 -IB manage.py report`。
 4. 等回复生成完毕并刷新报告。两个话题各自出现“已核验”的新记录，才表明两条真实响应已经匹配。仅显示“服务运行中”或“监听中”只能说明程序或文件监控已运行。
 
+### 已安装旧版时升级
+
+仅适用于通过本仓库 `manage.py` 安装的版本。等任务完成，完全退出 Codex，在原安装目录运行 `stop.cmd`。将最新版 ZIP 解压到新目录，在新目录执行 `py -3 -IB manage.py install --accept`，随后执行 `py -3 -IB manage.py test` 和 `py -3 -IB manage.py status`。现有登录启动项和核验记录保留。重开 Codex，在报告的“最近诊断”中确认出现“转发已启动”。若服务仍在运行，安装命令只检查状态，不覆盖正在使用的代码。其他来源的独立安装请勿直接覆盖。
+
 ## 使用与退出
 
 安装目录默认是 `%USERPROFILE%\.codex\model-audit`。安装完成后可以移走下载目录。以下命令可在下载目录或安装目录运行。
@@ -58,6 +62,31 @@ py -3 -IB manage.py install --accept --startup
 - 使用 `--startup` 时，会在当前 Windows 用户的“启动”文件夹中添加 `Codex Model Audit.lnk`。登录后运行，无需管理员权限。暂停状态会跨登录保留，运行 `start.cmd` 可解除暂停。
 - 切换账号、服务提供方或 API 密钥前，先停止核验、恢复直连，再重开 Codex。
 - 完整移除时，请先运行 `uninstall.cmd`，确认已恢复直连并退出程序，再按需删除安装目录。为防误删，卸载命令保留程序文件和本地核验记录。
+
+## 异常排查
+
+打开安装目录的 **`report.html` → 最近诊断**，可以看到本次运行最近 12 条事件，时间按本机时区显示。连不上时先看最近的事件和观察位置。**只有模型重路由会弹窗**。以下事件、核验缺失和恢复都静默记录，程序不会因此重试请求、切换模型或发送测试消息。
+
+| 观察位置 | 常见记录 | 建议核对 |
+| --- | --- | --- |
+| 本机程序 | 监听端口失败、配置异常、会话文件不可读 | 查看进程状态、端口占用和文件权限 |
+| 本机客户端连接 | 本机客户端断开或取消 | 是否手动停止、退出或重启了 Codex |
+| 网络 / TLS | DNS 解析失败、连接超时、证书校验失败、上游链路中断 | 检查本机网络、代理或隧道、系统时间。保留证书校验 |
+| 上游响应 | HTTP 状态码、握手被拒、服务端返回错误或未完成事件 | 401/403 查看登录和权限，429 查看限制，5xx 可对照 [OpenAI 服务状态](https://status.openai.com/) |
+| 原因未定 | 等待超时、Codex 重试、响应未完成、缺少核验证据 | 对照前后事件，单凭这些记录无法判断是哪一端故障 |
+
+“同类请求后续成功”表示本次运行中同一接口类别、同一协议再次成功，耗时从该组首次异常算起。并发时可能来自其他话题。能从本机 Codex 日志识别重试时，记录客户端报告的重试序号和计划等待时间。若能关联话题和轮次，会在 10 分钟内检查后续核验结果。“重试后同轮已有核验结果”只说明该轮后续有响应通过核验。以上记录都无法证明原请求一定成功，也无法仅凭上游状态码认定官方服务宕机。
+
+跨重启排查请查看安装目录中的 **`diagnostics.jsonl`**，每行一个事件，时间为 UTC。文件满 1 MiB 后轮换，另保留 `diagnostics.1.jsonl` 和 `diagnostics.2.jsonl`，编号越大越旧。默认位置可在 PowerShell 查询。
+
+```powershell
+$homeDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$log = Join-Path $homeDir 'model-audit\diagnostics.jsonl'
+Get-Content -LiteralPath $log -Tail 20 -Encoding UTF8 | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+    Format-Table time, area, event, target, protocol, stage, status, elapsed_ms, retry, delay_ms -AutoSize
+```
+
+日志从升级启用时开始，无法补录之前的错误。程序停止、跳过本机转发、客户端日志缺失或磁盘不可写时，诊断可能不完整。报告与 `status` 命令会显示本次运行的日志写入失败次数。不要公开本机日志或报告，详见 [数据与安全说明](SECURITY.md)。
 
 ## 原理和范围
 
@@ -76,6 +105,6 @@ Codex 的请求设置和用量记录只能提供请求侧信息。程序从同�
 
 **无法连接 Codex**　先等当前任务结束，再运行 `stop.cmd` 并重开 Codex。若 Python 已损坏，请按 [手动恢复说明](SECURITY.md#手动恢复) 操作。
 
-**需要开发自测**　在隔离的 Python 环境安装 `requirements.txt` 后运行 `python -IB app/selftest.py`。测试使用回环模拟服务和临时文件，覆盖 WebSocket、SSE、新旧话题并发、延迟匹配、证据冲突、提醒去重及配置恢复。无需登录或真实模型额度。
+**需要开发自测**　在隔离的 Python 环境安装 `requirements.txt` 后运行 `python -IB app/selftest.py`。测试使用回环模拟服务和临时文件，覆盖 WebSocket、SSE、新旧话题并发、延迟匹配、证据冲突、提醒去重及配置恢复，也会模拟网络和上游异常，检查脱敏、轮换、重试、后续成功和日志写入失败。无需登录或真实模型额度。
 
 相关官方资料见 [Codex 配置项](https://developers.openai.com/codex/config-reference/)、[App Server 事件](https://developers.openai.com/codex/app-server/#turn-events) 和 [Responses API 的响应字段](https://developers.openai.com/api/reference/resources/responses/methods/retrieve/)。

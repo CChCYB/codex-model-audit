@@ -2,12 +2,14 @@ import html
 import os
 import time
 
+from diagnostics import EVENTS, LABELS
+
 
 def esc(s):
     return html.escape(str(s or "—"))
 
 
-def render(base, stat, summary):
+def render(base, stat, summary, journal=None):
     status = {
         "verified": "已核验",
         "waiting": "等待匹配",
@@ -31,9 +33,7 @@ def render(base, stat, summary):
         from datetime import datetime
 
         return (
-            datetime.fromisoformat(t.replace("Z", "+00:00"))
-            .astimezone()
-            .strftime("%m-%d %H:%M:%S")
+            datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone().strftime("%m-%d %H:%M:%S")
         )
 
     def table(title, heads, items):
@@ -84,6 +84,56 @@ def render(base, stat, summary):
                 for r in summary["alerts"]
             ],
         )
+    if journal is not None:
+        stages = {
+            "start": "启动",
+            "stop": "停止",
+            "connect": "连接",
+            "read": "接收",
+            "write": "发送",
+            "stream": "响应流",
+            "client": "客户端",
+            "check": "核验",
+        }
+
+        def diagnostic_row(r):
+            details = []
+            if "status" in r:
+                details.append("状态码 " + str(r["status"]))
+            if "retry" in r:
+                details.append("第 " + str(r["retry"]) + " 次重试")
+            if "delay_ms" in r:
+                details.append("计划等待 " + str(r["delay_ms"]) + " ms")
+            if "elapsed_ms" in r:
+                label = "距首次异常 " if r["event"] == "next_success" else "耗时 "
+                details.append(label + str(r["elapsed_ms"]) + " ms")
+            target = {
+                "audit": "核验程序",
+                "responses": "模型响应",
+                "models": "模型列表",
+                "other": "其他接口",
+            }[r["target"]]
+            if r["protocol"] != "internal":
+                target += " / " + r["protocol"].upper()
+            return (
+                timestamp(r["time"]),
+                LABELS[r["area"]],
+                target,
+                stages[r["stage"]],
+                EVENTS[r["event"]][1],
+                " · ".join(details),
+            )
+
+        page += table(
+            "最近诊断 · 仅本机记录",
+            ["时间", "观察位置", "接口", "阶段", "事件", "详情"],
+            [diagnostic_row(r) for r in reversed(journal.recent)],
+        )
+        page += (
+            "<p>仅列出本次运行最近 12 条。完整记录见安装目录的 diagnostics*.jsonl。"
+            "同类后续成功只代表相同接口类别和协议再次成功。超时和重试无法单独确定故障原因。"
+            "日志写入失败 " + str(journal.dropped) + " 次。</p>"
+        )
     page += table(
         "最近回复",
         ["会话", "时间", "类型", "请求型号", "服务端型号", "核验结果"],
@@ -113,7 +163,7 @@ def render(base, stat, summary):
             for s in summary["threads"]
         ],
     )
-    page += "<small>仅保存核验所需的本机元数据，不展示会话内容。用“恢复直连.cmd”可暂停核验。</small></html>"
+    page += "<small>仅保存本机核验元数据和脱敏诊断记录，不展示会话内容。</small></html>"
     tmp = base / "report.html.next"
     tmp.write_text(page, encoding="utf-8")
     os.replace(tmp, base / "report.html")

@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aiohttp
+import diagnostics
 from aiohttp import web
 from audit import BASE, HOME, Stream
 from multidict import CIMultiDict
@@ -146,8 +147,9 @@ class SSE:
 
 
 class Transport:
-    def __init__(self, session, evidence, sock):
+    def __init__(self, session, evidence, sock, journal=None):
         self.session = session
+        self.journal = journal
         self.evidence = evidence
         self.host = "127.0.0.1:" + str(sock.getsockname()[1])
         self.prefix = "/model-check-" + secrets.token_hex(20)
@@ -172,18 +174,25 @@ class Transport:
         if ".." in clean or "\\" in clean or "%" in clean or "//" in clean or "#" in clean:
             return web.Response(status=400)
         self.calls += 1
+        websocket = r.headers.get("Upgrade", "").lower() == "websocket"
+        target = {BACKEND + "/responses": "responses", BACKEND + "/models": "models"}.get(
+            clean, "other"
+        )
+        trace = diagnostics.Exchange(self.journal, target, "ws" if websocket else "http")
         try:
-            if r.headers.get("Upgrade", "").lower() == "websocket":
-                return await self.ws(r, sub)
-            return await self.http(r, sub, clean)
+            if websocket:
+                return await self.ws(r, sub, trace)
+            return await self.http(r, sub, clean, trace)
         except aiohttp.WSServerHandshakeError as e:
             self.failures += 1
+            trace.fault("handshake", e.status)
             return web.Response(status=e.status if 400 <= e.status < 600 else 502)
-        except Exception:
+        except Exception as exc:
             self.failures += 1
+            trace.fault(diagnostics.classify(exc, trace.stage == "client"))
             return web.Response(status=502, text="Upstream unavailable")
 
-    async def http(self, r, sub, clean):
+    async def http(self, r, sub, clean, trace):
         h = filtered(r.headers)
         is_response = clean == BACKEND + "/responses"
         if is_response:
@@ -195,19 +204,24 @@ class Transport:
             data=r.content if r.can_read_body else None,
             allow_redirects=False,
         ) as src:
+            trace.stage = "read"
             if 300 <= src.status < 400 and src.status != 304:
+                trace.fault("redirect", src.status)
                 return web.Response(status=502)
+            if src.status >= 400:
+                trace.fault("http_status", src.status)
             res = web.StreamResponse(status=src.status, headers=filtered(src.headers))
+            trace.stage = "client"
             await res.prepare(r)
             parse = is_response and src.status == 200 and not src.headers.get("Content-Encoding")
-            sse = (
-                SSE(Stream(self.evidence, src.headers))
-                if parse and src.content_type == "text/event-stream"
-                else None
-            )
+            stream = Stream(self.evidence, src.headers, trace.observe) if parse else None
+            sse = SSE(stream) if parse and src.content_type == "text/event-stream" else None
             buf = bytearray() if parse and src.content_type == "application/json" else None
+            trace.stage = "read"
             async for part in src.content.iter_any():
+                trace.stage = "client"
                 await res.write(part)
+                trace.stage = "read"
                 if sse:
                     sse.feed(part)
                 if buf is not None:
@@ -219,13 +233,20 @@ class Transport:
                 sse.feed(b"\n\n")
             if buf:
                 with contextlib.suppress(Exception):
-                    Stream(self.evidence, src.headers).feed(
-                        {"type": "response.completed", "response": json.loads(buf)}
+                    obj = json.loads(buf)
+                    kind = {"failed": "response.failed", "incomplete": "response.incomplete"}.get(
+                        obj.get("status"), "response.completed"
                     )
+                    stream.feed({"type": kind, "response": obj})
+            if parse and not trace.completed and not trace.failed:
+                trace.fault("interrupted", stage="stream")
+            trace.stage = "client"
             await res.write_eof()
+            if not is_response and not trace.failed:
+                trace.success()
             return res
 
-    async def ws(self, r, sub):
+    async def ws(self, r, sub, trace):
         protocols = [
             v.strip() for v in r.headers.get("Sec-WebSocket-Protocol", "").split(",") if v.strip()
         ]
@@ -244,22 +265,47 @@ class Transport:
                 autoping=True,
             )
             down.headers.extend(filtered(up._response.headers, True))
+            trace.stage = "client"
             await down.prepare(r)
             self.upgrades += 1
-            stream = Stream(self.evidence)
+            trace.stage = "stream"
+            stream = Stream(self.evidence, observer=trace.observe)
 
             async def pump(src, dest, server):
-                async for m in src:
-                    if m.type == aiohttp.WSMsgType.TEXT:
+                reading = True
+                try:
+                    async for m in src:
+                        if m.type == aiohttp.WSMsgType.ERROR:
+                            raise src.exception() or ConnectionError()
+                        if m.type not in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
+                            continue
                         if server:
                             stream.wire(m.data)
-                        await dest.send_str(m.data)
-                    elif m.type == aiohttp.WSMsgType.BINARY:
-                        if server:
-                            stream.wire(m.data)
-                        await dest.send_bytes(m.data)
-                    elif m.type == aiohttp.WSMsgType.ERROR:
-                        break
+                        reading = False
+                        if m.type == aiohttp.WSMsgType.TEXT:
+                            await dest.send_str(m.data)
+                        else:
+                            await dest.send_bytes(m.data)
+                        reading = True
+                    if not trace.failed and (
+                        src.exception() or src.close_code not in (None, 1000, 1001)
+                    ):
+                        trace.fault(
+                            "disconnected" if server else "client_io",
+                            stage="read" if server else "client",
+                        )
+                    elif stream.rid and not trace.failed:
+                        trace.fault(
+                            "interrupted" if server else "client_io",
+                            stage="stream" if server else "client",
+                        )
+                except Exception as exc:
+                    local = server != reading
+                    if not trace.failed:
+                        trace.fault(
+                            diagnostics.classify(exc, local),
+                            stage="client" if local else ("read" if reading else "write"),
+                        )
 
             jobs = [
                 asyncio.create_task(pump(up, down, True)),
@@ -286,7 +332,7 @@ def bind_port(port=0):
 
 
 def no_redirect(t, ctx, params):
-    raise ValueError("unexpected redirect")
+    raise diagnostics.RedirectBlocked()
 
 
 def client():
@@ -306,11 +352,11 @@ def client():
     )
 
 
-async def start(sess, ev, endpoint=None):
+async def start(sess, ev, endpoint=None, journal=None):
     if endpoint and not owned(endpoint):
         raise ValueError("unexpected route")
     sock = bind_port(int(endpoint.split(":")[2].split("/")[0]) if endpoint else 0)
-    tr = Transport(sess, ev, sock)
+    tr = Transport(sess, ev, sock, journal)
     if endpoint:
         tr.prefix = endpoint.split(tr.host, 1)[1][: -len(BACKEND)]
         tr.url = endpoint

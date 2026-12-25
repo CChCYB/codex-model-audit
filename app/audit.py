@@ -59,8 +59,9 @@ class Evidence:
 class Stream:
     """Only consume downstream server events. Do not reuse WebSocket handshake data across replies."""
 
-    def __init__(self, sink, final_headers=None):
+    def __init__(self, sink, final_headers=None, observer=None):
         self.sink = sink
+        self.observer = observer
         self.initial = headers(final_headers)
         self.clear()
 
@@ -86,8 +87,12 @@ class Stream:
         ):
             return
         if kind in ("response.failed", "response.incomplete", "error"):
+            if self.observer:
+                self.observer(kind, event.get("status"))
             self.clear()
             return
+        if kind == "response.created" and self.observer:
+            self.observer(kind)
         body = event.get("response")
         if not isinstance(body, dict):
             body = {}
@@ -125,6 +130,8 @@ class Stream:
                     ):
                         self.mids.add(sig(i["id"]))
                 self.sink.record(self.rid, self.models if not self.bad else [None], self.mids)
+                if self.observer:
+                    self.observer(kind)
             self.clear()
 
     def wire(self, b):
